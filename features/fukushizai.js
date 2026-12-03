@@ -24,12 +24,12 @@
   var SOURCES = {
     852: { label: '商品管理表', f: { name: '商品名', jan: 'JANコード', price: '税込価格', cat: '商品カテゴリ', seizo: '製造先', box: 'BOX入数', carton: 'カートン入数', hanro: '販路' }, alt: {}, base: '' },
     867: { label: '進捗表', f: { name: '商品名', jan: 'JANコード', price: '', cat: '商品カテゴリ', seizo: '製造工場', box: '', carton: '', hanro: '販路' },
-           alt: { name: 'シート_商品名', jan: 'シート_JAN', price: 'シート_税込', seizo: 'シート_製造先', box: 'シート_BOX入数', carton: 'シート_入り数', hanro: 'シート_販路', holder: 'シート_権利元', tab: 'シート_進捗タブ', prize: 'シート_プライズコード' }, base: '商品名 != ""' }
+           alt: { name: 'シート_商品名', jan: 'シート_JAN', price: 'シート_税込', seizo: 'シート_製造先', box: 'シート_BOX入数', carton: 'シート_入り数', hanro: 'シート_販路', holder: 'シート_権利元', tab: 'シート_進捗タブ', prize: 'シート_プライズコード', kinds: 'シート_種類', assort: 'シート_アソート相談' }, base: '商品名 != ""' }
   };
   var SRC = SOURCES[APP] || SOURCES[852];
   var F = SRC.f;
   var KIND = { carton: 'カートンマーク', sticker: '副資材(裏貼りシール)' };
-  var NUM = { perBag: 1, bags: 1 };
+  var NUM = { perBag: 1, bags: 1, kinds: 1, qty: 1 };
 
   var root, products = [], items = [], master = {}, countries = [], kinds = {}, step = 0, draft = null, pickFilter = '', picked = {}, seizoNames = null, skipped = 0, titles = [], titlesAt = '', stat = {}, gotAi = {}, fileBase = '', onChange = null, stMats = {}, stGeneric = {}, cautions = [], cautionPicks = {}, sheetOn = true;
 
@@ -51,8 +51,11 @@
     var sheet = !val(r, SRC.f.name).trim() && !!val(r, SRC.alt.name).trim();   // スプレッドシート由来の行
     return { id: +r.$id.value, name: pick('name'), jan: pick('jan').normalize('NFKC').replace(/[^0-9]/g, '') || prizeJan(pick('prize')), priceIn: digits(pick('price')), category: val(r, F.cat),
              seizo: pick('seizo').normalize('NFKC'), box: digits(pick('box')), carton: /^[0-9,]+$/.test(pick('carton').normalize('NFKC')) ? digits(pick('carton')) : '',
-             hanro: pick('hanro') || (sheet ? (pick('tab') === 'カプセル' ? 'カプセル' : '一般') : ''), holder: pick('holder') };   // シート由来で販路が空の行は、進捗表のタブ(シート_進捗タブ)が「カプセル」ならカプセル
+             hanro: pick('hanro') || (sheet ? (pick('tab') === 'カプセル' ? 'カプセル' : '一般') : ''), holder: pick('holder'),
+             // プライズコード(BCR000123PZ)の商品は、プライズのカートン(Code39・アミューズメント専用景品)で作る(2026-12-03)。種類・アソートの内訳もカートンに入る
+             prize: /^BCR\d{6}PZ$/.test(pick('prize').normalize('NFKC').trim().toUpperCase()) ? pick('prize').normalize('NFKC').trim().toUpperCase() : '', kinds: pick('kinds'), assort: pick('assort') };   // シート由来で販路が空の行は、進捗表のタブ(シート_進捗タブ)が「カプセル」ならカプセル
   }
+  var canMake = function (p) { return !!(p.jan || p.prize); };   // JAN かプライズコードがあれば作れる
   var isInt = function (v) { v = String(v).trim().normalize('NFKC'); return /^[0-9]+$/.test(v) && +v > 0; };
   var chunk = function (a, n) { var o = []; for (var i = 0; i < a.length; i += n) o.push(a.slice(i, i + n)); return o; };
 
@@ -295,16 +298,16 @@
       products = recs.map(toProduct);
       if (ids.length) products.sort(function (a, b) { return ids.indexOf(a.id) - ids.indexOf(b.id); });   // 進捗表の表で選んだ行の順(上から)にする
       // JAN のある商品(=作れる商品)を上に。それぞれの中は新しい順のまま
-      products = products.filter(function (p) { return p.jan; }).concat(products.filter(function (p) { return !p.jan; }));
+      products = products.filter(canMake).concat(products.filter(function (p) { return !canMake(p); }));
       if (!ids.length) return renderPick();
-      var ok = products.filter(function (p) { return p.jan; });
+      var ok = products.filter(canMake);
       if (ok.length && ok.length <= 50) {   // 選んだ行に JAN があれば、そのまま中身の確認へ
         ok.forEach(function (p) { picked[p.id] = 1; });
         skipped = products.length - ok.length;
         return prepare();
       }
       renderPick();
-      msg(ok.length ? '一度に作れるのは 50 商品までです。作る商品を選び直してください' : '選んだ行には JAN の入った商品がありません', 'bad');
+      msg(ok.length ? '一度に作れるのは 50 商品までです。作る商品を選び直してください' : '選んだ行には JAN かプライズコードの入った商品がありません', 'bad');
     }).catch(fail);
   }
   function renderPick() {
@@ -312,10 +315,10 @@
       '<table><thead><tr><th style="width:34px"></th><th>商品名</th><th>商材</th><th>製造先</th><th>JAN</th><th>税込</th><th title="この機能で作って確定したか、フォルダに保存したか">作成・保存</th></tr></thead><tbody></tbody></table>';
     var draw = function () {
       var q = pickFilter.trim().toLowerCase();
-      var list = products.filter(function (p) { return !q || (p.name + ' ' + p.jan).toLowerCase().indexOf(q) >= 0; });
+      var list = products.filter(function (p) { return !q || (p.name + ' ' + p.jan + ' ' + p.prize).toLowerCase().indexOf(q) >= 0; });
       $('tbody').innerHTML = list.slice(0, 300).map(function (p) {
-        return '<tr class="row" data-id="' + p.id + '"><td><input type="checkbox" ' + (picked[p.id] ? 'checked' : '') + (p.jan ? '' : ' disabled') + '></td><td>' + esc(p.name) +
-          '</td><td>' + esc(p.category) + '</td><td>' + (esc(p.seizo) || '<span style="color:#aaa">空</span>') + '</td><td class="num">' + (esc(p.jan) || '<span style="color:#e74c3c">JANなし</span>') +
+        return '<tr class="row" data-id="' + p.id + '"><td><input type="checkbox" ' + (picked[p.id] ? 'checked' : '') + (canMake(p) ? '' : ' disabled') + '></td><td>' + esc(p.name) +
+          '</td><td>' + esc(p.category) + '</td><td>' + (esc(p.seizo) || '<span style="color:#aaa">空</span>') + '</td><td class="num">' + (esc(p.jan || p.prize) || '<span style="color:#e74c3c">JANなし</span>') +
           '</td><td>' + (p.priceIn ? esc(Math.round(+p.priceIn)) + '円' : '<span style="color:#aaa">空</span>') + '</td><td>' + statHtml(p.id) + '</td></tr>';
       }).join('') + (list.length > 300 ? '<tr><td colspan="7" style="color:#888">ほか ' + (list.length - 300) + ' 件。上の欄でさがしてください</td></tr>' : '');
       $$('tr.row').forEach(function (tr) {
@@ -329,7 +332,7 @@
     };
     var foot = function () {
       var n = Object.keys(picked).length;
-      msg(n ? n + '件選択中' : '作る商品にチェックを入れてください(JAN のない商品は選べません)', n ? 'good' : '');
+      msg(n ? n + '件選択中' : '作る商品にチェックを入れてください(JAN もプライズコードもない商品は選べません)', n ? 'good' : '');
       $('.go').disabled = n === 0; $('.go').textContent = n ? '次へ(' + n + '件)' : '次へ';
     };
     $('.find').oninput = function (e) { pickFilter = e.target.value; draw(); };
@@ -358,7 +361,16 @@
     var pSeizo = seizoNames ? Promise.resolve() : kget(CONFIG.appSeizo, '', ['製造先名']).then(function (rs) {
       seizoNames = rs.map(function (r) { return val(r, '製造先名'); });
     }).catch(function () { seizoNames = []; });   // 製造先マスタが読めない人でも作れる(原産国は選んでもらう形になる)
-    Promise.all([pMaster, pDup, pSeizo]).then(function () {
+    var pzs = sel.map(function (p) { return p.jan ? '' : p.prize; }).filter(Boolean);   // プライズコードの商品は、JANマスターの「プライズコード」の行と見比べる
+    var pPrize = Promise.all(chunk(pzs, 100).map(function (part) {
+      return kget(CONFIG.appMaster, inq('プライズコード', part), ['$id', 'プライズコード', '商品名', '備考']);
+    })).then(function (pages) {
+      [].concat.apply([], pages).forEach(function (r) {
+        var c = val(r, 'プライズコード');
+        (master[c] = master[c] || []).push({ id: r.$id.value, name: val(r, '商品名'), priceIn: '', note: val(r, '備考') });
+      });
+    });
+    Promise.all([pMaster, pDup, pSeizo, pPrize]).then(function () {
       if (!F.price) sel.forEach(function (p) {   // 価格の項目がないアプリ(進捗表)は、JANマスターの価格を使う
         if (!p.priceIn && master[p.jan] && master[p.jan].length === 1) p.priceIn = master[p.jan][0].priceIn;
       });
@@ -576,6 +588,7 @@
   function guardHtml(it) {
     var g = it.guard; if (!g) return '';
     var m = g.master ? '<div class="m">JANマスター：' + esc(g.master.name) + '／' + esc(g.master.priceIn) + '円</div>' : '';
+    if (g.level === 'ok' && g.prize) return '<div class="line okline">✓ プライズコード ' + esc(g.prize) + ' は JANマスターと一致(商品名も)。プライズのカートン(アミューズメント専用景品)で作ります</div>';
     if (g.level === 'ok') return '<div class="line okline">✓ JAN ' + esc(it.product.jan) + ' は JANマスターと一致(商品名・税込価格も)</div>';
     if (g.level === 'stop') return '<div class="guard stop"><b>✕ JAN のずれを見つけたので、この商品は作りません</b><br>' + g.stop.map(esc).join('<br>') + m +
       '<div class="m">' + SRC.label + 'かJANマスターを直してから、もう一度開いてください。ほかの商品はこのまま作れます。</div></div>';
